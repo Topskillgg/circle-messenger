@@ -1,0 +1,12 @@
+venv/
+manager_cycle_venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+circle.db
+*.sqlite3
+.env
+.idea/
+.vscode/
+*.log
