@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import desc
 from database import engine, Base, SessionLocal
 from deps import get_db
-from schemas import UserCreate, RoomCreate, MessageCreate
+from schemas import UserCreate, RoomCreate, MessageCreate, JoinRoom
 from datetime import datetime, timezone
 import models as md
 from security import (
@@ -42,7 +42,7 @@ def register(user_data: UserCreate, db: Session = Depends(get_db)):
         db.commit()
     except Exception as e:
         if "UNIQUE constraint failed" in str(e):
-            return {"detail": f"Ошибка: имя {user_data.username} уже занято!"}
+            raise HTTPException(409, detail=f"Ошибка: имя {user_data.username} уже занято!")
         else:
             return {"user": f"Пользователь не создан: {e}"}
     return {"user": f"Пользователь {user_data.username} зарегестрирован"}
@@ -121,15 +121,15 @@ async def room(room_id, websocket: WebSocket, token: str):
 
 
 @app.post("/rooms") # Создание комнаты
-def create_room(
-    room_data: RoomCreate,
-    current_user: str = Depends(get_current_user),
-    db: Session = Depends(get_db),):
+def create_room(room_data: RoomCreate,current_user: str = Depends(get_current_user),db: Session = Depends(get_db),):
     symbols = string.digits + string.ascii_letters
     invite_code = "".join(s.choice(symbols) for _ in range(16))
     new_room = md.Room(title=room_data.title, invite_code=invite_code)
     try:
         db.add(new_room)
+        db.commit()
+        new_room_member = md.ReadMembers(user_id=current_user.id, room_id = new_room.id)
+        db.add(new_room_member)
         db.commit()
         return {"Room_id": new_room.id, "invite_code": invite_code}
     except:
@@ -137,7 +137,8 @@ def create_room(
 
 @app.get("/rooms")
 def read_rooms(db: Session = Depends(get_db),current_user: str = Depends(get_current_user)):
-    rooms = db.query(md.Room).all()
+    rooms = db.query(md.Room).join(md.ReadMembers, md.ReadMembers.room_id == md.Room.id).filter(md.ReadMembers.user_id == current_user.id).all()
+
     return rooms
 
 
@@ -147,21 +148,67 @@ def read_messages(
     room_id,
     current_user: str = Depends(get_current_user),
     db: Session = Depends(get_db),
-):
-    messages = (
-        db.query(md.Message)
+): 
+    member = db.query(md.ReadMembers).filter(md.ReadMembers.room_id == room_id, md.ReadMembers.user_id == current_user.id).first()
+    if member:
+        messages = (
+        db.query(md.Message, md.User).join(md.User, md.User.id == md.Message.user_id)
         .filter(md.Message.room_id == room_id)
         .order_by(desc(md.Message.created_at))
         .all()
-    )
-    return messages
+    ) 
+    else:
+        raise HTTPException(403, detail=f'Такого пользователя нет в комнате {room_id}')
+    msgs = []
+    for msg, user in messages:
+        msgs.append({'id': msg.id, 'username': user.username, 'text': msg.text})
+    return msgs
 
 @app.post("/rooms/{room_id}/messages")   # Создать сообщение
 def create_message(message_data: MessageCreate, room_id, db: Session = Depends(get_db), current_user: str = Depends(get_current_user)):
-    new_message = md.Message(text= message_data.text,created_at = datetime.now(timezone.utc), user_id = current_user.id, room_id=room_id )
-    try:
-        db.add(new_message)
-        db.commit()
-        return {"Message_id": new_message.id, "message_text": new_message.text}
-    except:
-        raise HTTPException(500)
+    user= db.query(md.ReadMembers).filter(md.ReadMembers.room_id == room_id, md.ReadMembers.user_id == current_user.id).first()
+    if user:
+        new_message = md.Message(text= message_data.text,created_at = datetime.now(timezone.utc), user_id = current_user.id, room_id=room_id )
+        try:
+            db.add(new_message)
+            db.commit()
+            return {"Message_id": new_message.id, "message_text": new_message.text}
+        except:
+            raise HTTPException(500)
+    else:
+        raise HTTPException(403)
+    
+@app.post("/rooms/join")
+def join_in_room(invite_code_data: JoinRoom, db: Session = Depends(get_db), current_user: str = Depends(get_current_user)):
+    room = db.query(md.Room).filter(md.Room.invite_code == invite_code_data.invite_code).first()
+    if room:
+        member = db.query(md.ReadMembers).filter(md.ReadMembers.user_id == current_user.id, md.ReadMembers.room_id == room.id).first()
+        if not member:
+            new_member = md.ReadMembers(user_id = current_user.id, room_id = room.id)
+            try:
+                db.add(new_member)
+                db.commit()
+                return {'Member_id': new_member.user_id, 'Room_id': room.id}
+            except:
+                raise HTTPException(500)
+        else:
+            raise HTTPException(404, detail='Вы уже есть в данной комнате')
+    else:
+        raise HTTPException(404, detail='Такого кода не существует')
+    
+    
+@app.delete("/rooms/{room_id}/messages/{msg_id}")
+def delete_message(msg_id, db: Session = Depends(get_db), current_user: str = Depends(get_current_user)):
+    message = db.query(md.Message).filter(md.Message.id == msg_id).first()
+    if message:
+        if message.user_id == current_user.id:
+            try:
+                db.delete(message)
+                db.commit()
+                return {"Deleted_message": message.text}
+            except:
+                raise HTTPException(500)
+        else:
+            raise HTTPException(403)
+    else:
+        raise HTTPException(404)

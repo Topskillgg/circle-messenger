@@ -7,6 +7,12 @@ class UserCreate(BaseModel):
     
 class RoomCreate(BaseModel):
     title: str
+
     
 class MessageCreate(BaseModel):
     text: str
+  
+    
+class JoinRoom(BaseModel):
+    invite_code: str
+    
